@@ -3,6 +3,8 @@
 #include "kernel_sched.h"
 #include "kernel_proc.h"
 #include "kernel_cc.h"
+#include "kernel_streams.h"
+#include "kernel_sys.h"
 
 // FW Declaration
 void sys_ThreadExit(int exitval);
@@ -110,6 +112,10 @@ int sys_ThreadJoin(Tid_t tid, int* exitval)
 
     if (ptcb->is_detached) {
       ptcb->refcount--;
+      if (ptcb->is_exited && ptcb->refcount == 0) {
+        rlist_remove(&ptcb->thread_node);
+        free(ptcb);
+      }
       return -1;
     }
   }
@@ -136,20 +142,13 @@ int sys_ThreadJoin(Tid_t tid, int* exitval)
 int sys_ThreadDetach(Tid_t tid)
 {
   PTCB *ptcb = find_ptcb(tid);
-  if (ptcb == NULL) {
+  if (ptcb == NULL || ptcb->is_exited) {
     return -1;
   }
 
-  if (ptcb->is_exited && ptcb->refcount == 0) {
-    // It has exited, therefore we must clean it up
-    rlist_remove(&ptcb->thread_node);
-    free(ptcb);
-  } else {
-    ptcb->is_detached = 1;
-    kernel_broadcast(&ptcb->exit_condition);
-  }
-
-	return 0;
+  ptcb->is_detached = 1;
+  kernel_broadcast(&ptcb->exit_condition);
+  return 0;
 }
 
 /**
@@ -161,35 +160,77 @@ void sys_ThreadExit(int exitval)
   PCB *curproc = CURPROC;
   PTCB *ptcb = tcb->ptcb;
 
-  // Mark the PTCB as exited
+  /* Update the ptcb state and wake any waiting threads */
   ptcb->exitval = exitval;
   ptcb->is_exited = 1;
-
-  // Broadcast the exit condition
   kernel_broadcast(&ptcb->exit_condition);
 
-  // Decrease the thread count
-  curproc->thread_count--;
-
-  // If this is the main thread terminating
-  // save its exit status
+  /* Store the exit value */
   if (tcb == curproc->main_thread) {
     curproc->exitval = exitval;
   }
 
-  if (curproc->thread_count == 0) {
-    // Since this is the last thread, call sys_Exit
-    sys_Exit(curproc->exitval);
-  } else {
-    if (ptcb->is_detached) {
-      // Remove this thread from the list
-      rlist_remove(&ptcb->thread_node);
+  /* Update the thread count */
+  curproc->thread_count--;
 
-      // Free the ptcb
-      free(ptcb);
+  if (curproc->thread_count == 0) {
+    /* This is the last thread */
+
+    if (get_pid(curproc) == 1) {
+      while (sys_WaitChild(NOPROC, NULL) != NOPROC);
+    } else {
+      /* Move children to init */
+      PCB* initpcb = get_pcb(1);
+      while (!is_rlist_empty(&curproc->children_list)) {
+        rlnode* child = rlist_pop_front(&curproc->children_list);
+        child->pcb->parent = initpcb;
+        rlist_push_front(&initpcb->children_list, child);
+      }
+
+      /* Move zombies to init */
+      if (!is_rlist_empty(&curproc->exited_list)) {
+        rlist_append(&initpcb->exited_list, &curproc->exited_list);
+        kernel_broadcast(&initpcb->child_exit);
+      }
+
+      /* Notify the parent */
+      rlist_push_front(&curproc->parent->exited_list, &curproc->exited_node);
+      kernel_broadcast(&curproc->parent->child_exit);
     }
+
+    assert(is_rlist_empty(&curproc->children_list));
+    assert(is_rlist_empty(&curproc->exited_list));
+
+    /* Free the arguments */
+    if (curproc->args) {
+      free(curproc->args);
+      curproc->args = NULL;
+    }
+
+    /* Close all the open files */
+    for (int i = 0; i < MAX_FILEID; i++) {
+      if (curproc->FIDT[i] != NULL) {
+        FCB_decref(curproc->FIDT[i]);
+        curproc->FIDT[i] = NULL;
+      }
+    }
+
+    /* Free all the remaining ptcbs */
+    while (!is_rlist_empty(&curproc->thread_list)) {
+      rlnode* node = rlist_pop_front(&curproc->thread_list);
+      free(node->ptcb);
+    }
+
+    curproc->main_thread = NULL;
+    curproc->pstate = ZOMBIE;
+
+  } else if (ptcb->is_detached && ptcb->refcount == 0) {
+    /* There are other threads, but this is detached */
+    rlist_remove(&ptcb->thread_node);
+    free(ptcb);
   }
 
+  /* Terminate */
   kernel_sleep(EXITED, SCHED_USER);
 }
 
