@@ -24,6 +24,9 @@
 #include "tinyos.h"
 #include "util.h"
 
+/* FW Declaration */
+typedef struct process_thread_control_block PTCB;
+
 /*****************************
  *
  *  The Thread Control Block
@@ -91,6 +94,7 @@ enum SCHED_CAUSE {
 	SCHED_USER /**< @brief User-space code called yield */
 };
 
+
 /**
   @brief The thread control block
 
@@ -100,11 +104,14 @@ enum SCHED_CAUSE {
 typedef struct thread_control_block {
 
 	PCB* owner_pcb; /**< @brief This is null for a free TCB */
+  PTCB* ptcb;
 
 	cpu_context_t context; /**< @brief The thread context */
 	Thread_type type; /**< @brief The type of thread */
 	Thread_state state; /**< @brief The state of the thread */
 	Thread_phase phase; /**< @brief The phase of the thread */
+
+  int priority;
 
 	void (*thread_func)(); /**< @brief The initial function executed by this thread */
 
@@ -116,6 +123,10 @@ typedef struct thread_control_block {
 
 	enum SCHED_CAUSE curr_cause; /**< @brief The endcause for the current time-slice */
 	enum SCHED_CAUSE last_cause; /**< @brief The endcause for the last time-slice */
+
+  // Handles priority inversion
+  Mutex* held_mutex;
+  int saved_priority;
 
 #ifndef NVALGRIND
 	unsigned valgrind_stack_id; /**< @brief Valgrind helper for stacks. 
@@ -277,6 +288,30 @@ void initialize_scheduler(void);
   This is the default quantum for each thread, in microseconds.
   */
 #define QUANTUM (10000L)
+
+/**
+ * @brief Priority Levels
+ * 
+ * The amount of priority levels the scheduler uses.
+ * Level 0 is the highest priority and PRIORITY_LEVELS -1 is
+ * the lowest
+ */
+#define PRIORITY_LEVELS 5
+
+/**
+ * @brief Default Priority
+ * 
+ * The default priority a new thread will start with
+ */
+#define DEFAULT_PRIORITY (PRIORITY_LEVELS / 2)
+
+/**
+ * @brief Aging threshold
+ * 
+ * How much the thread is allowed to be aged for
+ * until we bump its priority
+ */
+#define AGING_THRESHOLD 15
 
 /** @} */
 

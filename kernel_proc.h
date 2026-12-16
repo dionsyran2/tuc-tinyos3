@@ -52,6 +52,10 @@ typedef struct process_control_block {
   rlnode children_node;   /**< @brief Intrusive node for @c children_list */
   rlnode exited_node;     /**< @brief Intrusive node for @c exited_list */
 
+  rlnode thread_list;     /**< @brief The thread list */
+
+  int thread_count;
+
   CondVar child_exit;     /**< @brief Condition variable for @c WaitChild. 
 
                              This condition variable is  broadcast each time a child
@@ -61,6 +65,26 @@ typedef struct process_control_block {
   FCB* FIDT[MAX_FILEID];  /**< @brief The fileid table of the process */
 
 } PCB;
+
+
+typedef struct process_thread_control_block {
+  TCB *thread_control_block; /**< @brief Pointer to the TCB */
+  PCB *process_control_block; /**< @brief Pointer to the PCB */
+
+  int exitval; /**< @brief the exit code (when the thread terminates) */
+  int is_exited; /**< @brief This is set to 1 if the thread has exited. Otherwise 0 */
+  int is_detached; /**< @brief This is set to 1 if the thread is detatched. Otherwise 0 */
+
+  int refcount; /**< @brief Amount of references (To prevent double frees) */
+
+  Task task; /**< @brief The start address of the thread */
+  int argl; /**< @brief The length of the arguments */
+  void *args; /**< @brief The argument array */
+
+  CondVar exit_condition;
+  rlnode thread_node;
+
+} PTCB;
 
 
 /**

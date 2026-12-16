@@ -170,6 +170,10 @@ TCB* spawn_thread(PCB* pcb, void (*func)())
 	tcb->rts = QUANTUM;
 	tcb->last_cause = SCHED_IDLE;
 	tcb->curr_cause = SCHED_IDLE;
+	tcb->priority = DEFAULT_PRIORITY;
+
+	tcb->held_mutex = NULL;
+	tcb->saved_priority = -1;
 
 	/* Compute the stack segment address and size */
 	void* sp = ((void*)tcb) + THREAD_TCB_SIZE;
@@ -225,9 +229,10 @@ void release_TCB(TCB* tcb)
   Both of these structures are protected by @c sched_spinlock.
 */
 
-rlnode SCHED; /* The scheduler queue */
+rlnode SCHED[PRIORITY_LEVELS]; /* The scheduler queues */
 rlnode TIMEOUT_LIST; /* The list of threads with a timeout */
 Mutex sched_spinlock = MUTEX_INIT; /* spinlock for scheduler queue */
+static int sched_cycles = 0;
 
 /* Interrupt handler for ALARM */
 void yield_handler() { yield(SCHED_QUANTUM); }
@@ -268,7 +273,7 @@ static void sched_register_timeout(TCB* tcb, TimerDuration timeout)
 static void sched_queue_add(TCB* tcb)
 {
 	/* Insert at the end of the scheduling list */
-	rlist_push_back(&SCHED, &tcb->sched_node);
+	rlist_push_back(&SCHED[tcb->priority], &tcb->sched_node);
 
 	/* Restart possibly halted cores */
 	cpu_core_restart_one();
@@ -319,6 +324,26 @@ static void sched_wakeup_expired_timeouts()
 }
 
 /*
+	Handles aging... Moves the first task of each 
+	queue to one priority above
+*/
+static void handle_aging() {
+	for (int i = 1; i < PRIORITY_LEVELS; i++) {
+		// If the queue is empty, skip it
+		if (is_rlist_empty(&SCHED[i])) continue;
+
+		// Get the first node
+		rlnode *node = rlist_pop_front(&SCHED[i]);
+
+		// Increase its priority
+		node->tcb->priority--;
+
+		// Push it on the higher priority queue
+		rlist_push_back(&SCHED[i - 1], node);
+	}
+}
+
+/*
   Remove the head of the scheduler list, if any, and
   return it. Return NULL if the list is empty.
 
@@ -326,14 +351,25 @@ static void sched_wakeup_expired_timeouts()
 */
 static TCB* sched_queue_select(TCB* current)
 {
-	/* Get the head of the SCHED list */
-	rlnode* sel = rlist_pop_front(&SCHED);
+	if (sched_cycles > AGING_THRESHOLD) {
+		sched_cycles = 0;
+		handle_aging();
+	}
 
-	TCB* next_thread = sel->tcb; /* When the list is empty, this is NULL */
+	TCB *next_thread = NULL;
+
+	for (int i = 0; i < PRIORITY_LEVELS; i++) {
+		if (is_rlist_empty(&SCHED[i])) continue;
+
+		rlnode *node = rlist_pop_front(&SCHED[i]);
+		next_thread = node->tcb;
+		break;
+	}
 
 	if (next_thread == NULL)
 		next_thread = (current->state == READY) ? current : &CURCORE.idle_thread;
 
+	sched_cycles++;
 	next_thread->its = QUANTUM;
 
 	return next_thread;
@@ -423,6 +459,24 @@ void yield(enum SCHED_CAUSE cause)
 	current->rts = remaining;
 	current->last_cause = current->curr_cause;
 	current->curr_cause = cause;
+
+	if (current->type != IDLE_THREAD) {
+		if (cause == SCHED_QUANTUM) {
+			// It completed its quantum so we decrease its priority
+			if (current->priority < PRIORITY_LEVELS - 1) {
+				current->priority++;
+			}
+		} else if (cause == SCHED_IO) {
+			// If its waiting for I/O, increase its priority
+			if (current->priority > 0) {
+				current->priority--;
+			}
+		} else if (cause == SCHED_MUTEX) {
+			// If its waiting for a MUTEX, set it to the lowest
+			// priority so we don't block the owner
+			current->priority = PRIORITY_LEVELS - 1;
+		}
+	}
 
 	/* Wake up threads whose sleep timeout has expired */
 	sched_wakeup_expired_timeouts();
@@ -521,7 +575,9 @@ static void idle_thread()
  */
 void initialize_scheduler()
 {
-	rlnode_init(&SCHED, NULL);
+	for (int i = 0; i < PRIORITY_LEVELS; i++) {
+		rlnode_init(&SCHED[i], NULL);
+	}
 	rlnode_init(&TIMEOUT_LIST, NULL);
 }
 

@@ -36,6 +36,8 @@ static inline void initialize_PCB(PCB* pcb)
   pcb->argl = 0;
   pcb->args = NULL;
 
+  pcb->thread_count = 0;
+
   for(int i=0;i<MAX_FILEID;i++)
     pcb->FIDT[i] = NULL;
 
@@ -43,6 +45,9 @@ static inline void initialize_PCB(PCB* pcb)
   rlnode_init(& pcb->exited_list, NULL);
   rlnode_init(& pcb->children_node, pcb);
   rlnode_init(& pcb->exited_node, pcb);
+
+  rlnode_init(& pcb->thread_list, NULL); // Initialize the thread_list
+
   pcb->child_exit = COND_INIT;
 }
 
@@ -121,7 +126,7 @@ void start_main_thread()
   void* args = CURPROC->args;
 
   exitval = call(argl,args);
-  Exit(exitval);
+  ThreadExit(exitval);
 }
 
 
@@ -179,6 +184,33 @@ Pid_t sys_Exec(Task call, int argl, void* args)
    */
   if(call != NULL) {
     newproc->main_thread = spawn_thread(newproc, start_main_thread);
+
+    PTCB *ptcb = malloc(sizeof(PTCB));
+    ptcb->thread_control_block = newproc->main_thread;
+    ptcb->process_control_block = newproc;
+    ptcb->exitval = 0;
+    ptcb->is_exited = 0;
+    ptcb->is_detached = 0;
+    ptcb->exit_condition = COND_INIT;
+    ptcb->refcount = 0;
+
+    ptcb->task = call;
+
+    // If ptcb->args != NULL for the main thread
+    // It causes a double free.
+    // Also they are not needed for the main thread. 
+    ptcb->argl = 0;
+    ptcb->args = NULL;
+
+    // Set the ptcb of the main thread
+    newproc->main_thread->ptcb = ptcb;
+    
+    // Add the thread to the process thread list
+    rlnode_init(&ptcb->thread_node, ptcb);
+    rlist_push_front(& newproc->thread_list, & ptcb->thread_node);
+    newproc->thread_count++;
+
+    // Start it
     wakeup(newproc->main_thread);
   }
 
@@ -345,6 +377,14 @@ void sys_Exit(int exitval)
       FCB_decref(curproc->FIDT[i]);
       curproc->FIDT[i] = NULL;
     }
+  }
+
+  /* Clean up all PTCBs */
+  while (!is_rlist_empty(& curproc->thread_list)) {
+    rlnode* node = rlist_pop_front(& curproc->thread_list);
+    PTCB* ptcb = node->ptcb;
+    
+    free(ptcb);
   }
 
   /* Disconnect my main_thread */
